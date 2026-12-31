@@ -93,6 +93,14 @@ pub struct Store {
 }
 
 impl Store {
+    /// The database file, or `None` for an in-memory store.
+    pub fn path(&self) -> Option<std::path::PathBuf> {
+        self.conn
+            .path()
+            .filter(|p| !p.is_empty())
+            .map(std::path::PathBuf::from)
+    }
+
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
@@ -528,7 +536,10 @@ mod tests {
         }
         let all = store.list_symbols_at_commit("ddd").unwrap();
         assert_eq!(all.len(), 2);
-        assert!(all.iter().all(|s| s.commit_sha == "ddd" && s.start_line >= 1));
+        assert!(
+            all.iter()
+                .all(|s| s.commit_sha == "ddd" && s.start_line >= 1)
+        );
         assert!(store.list_symbols_at_commit("missing").unwrap().is_empty());
     }
 
