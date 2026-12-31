@@ -13,9 +13,9 @@ Living roadmap notes: `docs/plans/2026-11-13-0000-feat-viva-full-roadmap-plan.md
 | Unit | Title | Owner | Status | Evidence |
 |------|-------|-------|--------|----------|
 | U1 | Workspace + HTML audit wedge | agent | **Done** | [#2](https://github.com/duketopceo/viva/pull/2), [#3](https://github.com/duketopceo/viva/pull/3); `cargo test -p viva` |
-| U2 / IDX-U1–U4 | Commit-pinned TypeScript indexer + path/symbol search | agent | **Done** | [#2](https://github.com/duketopceo/viva/pull/2); gate tests in `viva-index` / this PR; `cargo test -p viva-index -p viva-db -p viva-core` |
+| U2 / IDX-U1–U4 | Commit-pinned TypeScript indexer + symbol search | agent | **Done** | [#2](https://github.com/duketopceo/viva/pull/2); gate tests in `viva-index` / this PR; `cargo test -p viva-index -p viva-db -p viva-core` |
 | U3 | Evidence + assessment schema | agent | **Next** | Plan: `docs/plans/2026-11-14-0000-feat-viva-evidence-schema-plan.md` |
-| U4 (remainder) | FTS5 text search + callers/callees expansion | agent | Open | Path + symbol exact search landed with U2; FTS deferred |
+| U4 (remainder) | FTS5 text search + callers/callees expansion | agent | Open | Exact symbol-name search landed with U2; FTS deferred |
 | U5–U11 | Graph, Rune explorer, tutor, journeys | agent / Luke | Open | Origin plan |
 
 ## Phase 0 — Indexing core (plan v1, units U1–U4)
@@ -28,12 +28,13 @@ Living roadmap notes: `docs/plans/2026-11-13-0000-feat-viva-full-roadmap-plan.md
 - [ ] Evidence model: static / observed / inferred categories with source anchors
   (persistable schema — origin U3; explain already *labels* categories)
 - [x] Working-tree fingerprint so explanations bind to the exact revision viewed —
-  `fingerprint_tree` + `--fingerprint-dirty` on `viva index`
-- [x] Exact path + symbol search (text/FTS follows) — `viva search`;
-  `Store::find_symbols` / `find_symbols_by_path_prefix`
+  `fingerprint_tree` (paths and contents) + `--fingerprint-dirty` on `viva index`
+- [x] Exact symbol-name search (text/FTS follows) — `viva search`,
+  `Store::find_symbols`. Path-prefix lookup is a store API only
+  (`find_symbols_by_path_prefix`), not a CLI command
 
-**Gate:** index a TypeScript repo at a pinned commit; every indexed
-symbol resolves to file:line + commit.
+**Gate:** index both a TypeScript fixture and a real repository at a pinned
+commit; every indexed symbol resolves to file:line + commit.
 
 **Gate evidence (commands):**
 
@@ -42,10 +43,15 @@ cargo test -p viva-db -- list_symbols_at_commit
 cargo test -p viva-index -- phase0_gate
 cargo test --workspace
 cargo clippy --workspace -- -D warnings
-# optional CLI smoke (tmp git TS repo):
-#   cargo run -p viva -- --db /tmp/viva-gate.db index --repo <ts-git> --commit HEAD
-#   cargo run -p viva -- --db /tmp/viva-gate.db search signIn --repo <ts-git> --commit HEAD
+# real repository (read-only, in-memory database):
+VIVA_GATE_REPO=<ts-git> cargo test -p viva-index -- --ignored --nocapture phase0_gate
 ```
+
+**Real-repository result (2026-12-31):** passed on
+[tallyline](https://github.com/duketopceo/tallyline) at `7e18c0a`: all 2670
+indexed symbols resolved to file:line in the pinned commit. Known limit: indexing
+into an on-disk database commits every row separately; a `viva index` run on
+that repository was stopped unfinished after 10 minutes.
 
 ## Phase 1 — Understanding graph + explorer (units U5–U7)
 

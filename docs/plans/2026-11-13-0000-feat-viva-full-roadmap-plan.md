@@ -23,7 +23,7 @@ origin_plan: docs/plans/2026-11-12-0000-feat-viva-v1-plan.md
 |---|---|
 | Workspace crates `viva-db` / `viva-core` / CLI | Done |
 | HTML audit dashboard + pin/explain + CBM/graphify degrade | Done (Phase 0 wedge ahead of Rune) — [#2](https://github.com/duketopceo/viva/pull/2), [#3](https://github.com/duketopceo/viva/pull/3) |
-| Commit-pinned tree-sitter indexer + path/symbol search | **Done** — [#2](https://github.com/duketopceo/viva/pull/2); slice `docs/plans/2026-11-13-0001-feat-viva-commit-pinned-indexer-plan.md` (IDX-U1–U4) |
+| Commit-pinned tree-sitter indexer + symbol search | **Done** — [#2](https://github.com/duketopceo/viva/pull/2); slice `docs/plans/2026-11-13-0001-feat-viva-commit-pinned-indexer-plan.md` (IDX-U1–U4) |
 | Evidence/assessment schema | Next — `docs/plans/2026-11-14-0000-feat-viva-evidence-schema-plan.md` |
 | Understanding graph, tutor, journeys | Not started |
 

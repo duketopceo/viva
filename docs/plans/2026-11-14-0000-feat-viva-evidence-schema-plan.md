@@ -30,8 +30,8 @@ Maps to origin **U3** / **R4–R6**, **R14–R16**, **KTD3**, **KTD4**, **KTD6**
 
 | Slice ID | Maps to origin | Obligation |
 |---|---|---|
-| ES1 | R4, KTD3 | Evidence rows carry category enum + file:line + commit. |
-| ES2 | R4, KTD4 | Observed evidence requires `execution_ref` FK to an execution-record row that stores inputs + environment; insert without it or with a missing ref fails. |
+| ES1 | R4, KTD3 | Evidence rows carry category enum + file:line + commit; inferred rows also require non-null `model` and `prompt_version`. |
+| ES2 | R4, KTD4 | Observed evidence requires `execution_ref` FK to an execution-record row that stores inputs, environment, `command` and `commit_sha`; insert without it or with a missing ref fails. |
 | ES3 | R14–R16, KTD6 | Assessment rows append-only with question, response, rubric, refs, commit, hints, verification. |
 | ES4 | RS-dash | Existing HTML explain still labels categories; does not invent graph anchors. |
 
@@ -54,13 +54,13 @@ Maps to origin **U3** / **R4–R6**, **R14–R16**, **KTD3**, **KTD4**, **KTD6**
 
 - **Goal:** Schema enforces category and observed execution_ref integrity.
 - **Files:** `crates/viva-db/src/lib.rs` (or `schema/`).
-- **Approach:** Tables as origin U3; `category` constrained to `static|observed|inferred`; CHECK that `observed` implies non-null `execution_ref`; `execution_ref` is a foreign key to an execution-record table that stores the run's inputs and environment.
+- **Approach:** Tables as origin U3; `category` constrained to `static|observed|inferred`; CHECK that `observed` implies non-null `execution_ref`; `execution_ref` is a foreign key to an execution-record table that stores the run's inputs, environment, `command` and `commit_sha` (all non-null); CHECK that `inferred` implies non-null `model` and `prompt_version`.
 - **Verification:** `cargo test -p viva-db`.
 
 ### ES-U2. Store APIs + tests
 
 - **Goal:** Insert/list APIs; rejection tests for ES1–ES3.
-- **Test scenarios:** no category → fail; observed without execution_ref → fail; observed pointing at a missing execution record → fail; assessment round-trip; static row from indexer-shaped payload.
+- **Test scenarios:** no category → fail; observed without execution_ref → fail; observed pointing at a missing execution record → fail; inferred without `model` → fail; inferred without `prompt_version` → fail; execution record round-trip preserves inputs, environment, `command` and `commit_sha`; assessment round-trip; static row from indexer-shaped payload.
 - **Verification:** `cargo test -p viva-db`.
 
 ---
