@@ -594,6 +594,9 @@ export function signOut(): void {}
                 sym.end_byte,
                 text.len()
             );
+            let line_at = |byte: usize| text[..byte].matches('\n').count() as u32 + 1;
+            assert_eq!(sym.start_line, line_at(sym.start_byte as usize), "{}", sym.name);
+            assert_eq!(sym.end_line, line_at(sym.end_byte as usize), "{}", sym.name);
             let slice = &text[sym.start_byte as usize..sym.end_byte as usize];
             assert!(
                 slice.contains(&sym.name),
