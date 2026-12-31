@@ -5,7 +5,7 @@ use git2::{ObjectType, Oid, Repository, TreeWalkMode, TreeWalkResult};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 use tree_sitter::{Node, Parser, TreeCursor};
-use viva_core::fingerprint_tree;
+use viva_core::fingerprint_tree_excluding;
 use viva_db::{IndexRun, ReferenceRow, Store, SymbolEdge, SymbolRow, new_id};
 
 #[derive(Debug, Error)]
@@ -49,7 +49,10 @@ pub fn index_commit(store: &Store, opts: &IndexOptions) -> Result<IndexSummary> 
     let ignore = load_gitignore_at_tree(&repo, &tree)?;
 
     let fp = if opts.fingerprint_dirty {
-        Some(fingerprint_tree(&opts.repo_root).map_err(|e| IndexError::Msg(e.to_string()))?)
+        Some(
+            fingerprint_tree_excluding(&opts.repo_root, store.path().as_deref())
+                .map_err(|e| IndexError::Msg(e.to_string()))?,
+        )
     } else {
         None
     };
@@ -298,27 +301,16 @@ fn child_named(source: &str, node: Node, field: &str) -> Option<String> {
 }
 
 fn first_identifier(source: &str, node: Node) -> Option<String> {
-    let mut c = node.walk();
-    loop {
-        let n = c.node();
-        if n.kind() == "identifier" || n.kind() == "string" {
-            let t = n.utf8_text(source.as_bytes()).ok()?;
-            let cleaned = t.trim_matches('"').trim_matches('\'').to_string();
-            if !cleaned.is_empty() {
-                return Some(cleaned);
-            }
-        }
-        if c.goto_first_child() {
-            if let Some(v) = first_identifier(source, c.node()) {
-                return Some(v);
-            }
-            c.goto_parent();
-        }
-        if !c.goto_next_sibling() {
-            break;
+    if node.kind() == "identifier" || node.kind() == "string" {
+        let t = node.utf8_text(source.as_bytes()).ok()?;
+        let cleaned = t.trim_matches('"').trim_matches('\'').to_string();
+        if !cleaned.is_empty() {
+            return Some(cleaned);
         }
     }
-    None
+    let mut cursor = node.walk();
+    node.children(&mut cursor)
+        .find_map(|child| first_identifier(source, child))
 }
 
 fn call_name(source: &str, node: Node) -> Option<String> {
@@ -399,6 +391,7 @@ mod tests {
     use std::fs;
     use std::path::Path as StdPath;
     use tempfile::tempdir;
+    use viva_core::fingerprint_tree;
 
     fn fixture_root() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ts-mini")
@@ -565,12 +558,14 @@ export function signOut(): void {}
             !all.is_empty(),
             "fixture must yield at least one indexed symbol"
         );
-        let repo = Repository::open(dir.path()).unwrap();
-        let commit = repo
-            .find_commit(Oid::from_str(&sha).unwrap())
-            .unwrap();
+        assert_anchors_resolve(dir.path(), &sha, &all);
+    }
+
+    fn assert_anchors_resolve(root: &Path, sha: &str, all: &[SymbolRow]) {
+        let repo = Repository::open(root).unwrap();
+        let commit = repo.find_commit(Oid::from_str(sha).unwrap()).unwrap();
         let tree = commit.tree().unwrap();
-        for sym in &all {
+        for sym in all {
             assert_eq!(sym.commit_sha, sha);
             assert!(!sym.file_path.is_empty());
             assert!(sym.start_line >= 1);
@@ -595,7 +590,12 @@ export function signOut(): void {}
                 text.len()
             );
             let line_at = |byte: usize| text[..byte].matches('\n').count() as u32 + 1;
-            assert_eq!(sym.start_line, line_at(sym.start_byte as usize), "{}", sym.name);
+            assert_eq!(
+                sym.start_line,
+                line_at(sym.start_byte as usize),
+                "{}",
+                sym.name
+            );
             assert_eq!(sym.end_line, line_at(sym.end_byte as usize), "{}", sym.name);
             let slice = &text[sym.start_byte as usize..sym.end_byte as usize];
             assert!(
@@ -605,6 +605,48 @@ export function signOut(): void {}
                 sym.file_path
             );
         }
+    }
+
+    /// Gate on a real repository; reads it only. Run with:
+    /// `VIVA_GATE_REPO=<path> cargo test -p viva-index -- --ignored --nocapture phase0_gate`
+    #[test]
+    #[ignore = "needs VIVA_GATE_REPO"]
+    fn phase0_gate_real_repository() {
+        let root = PathBuf::from(std::env::var_os("VIVA_GATE_REPO").expect("set VIVA_GATE_REPO"));
+        let store = Store::open_in_memory().unwrap();
+        let summary = index_commit(
+            &store,
+            &IndexOptions {
+                repo_root: root.clone(),
+                commit_sha: "HEAD".into(),
+                fingerprint_dirty: false,
+            },
+        )
+        .unwrap();
+        let all = store.list_symbols_at_commit(&summary.commit_sha).unwrap();
+        assert!(!all.is_empty(), "no symbols indexed");
+        assert_eq!(all.len(), summary.symbols);
+        assert_anchors_resolve(&root, &summary.commit_sha, &all);
+        println!(
+            "gate: {} symbols resolved at {}",
+            all.len(),
+            summary.commit_sha
+        );
+    }
+
+    #[test]
+    fn import_statements_are_recorded_as_references() {
+        let mut parser = Parser::new();
+        parser
+            .set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into())
+            .unwrap();
+        let parsed = parse_typescript(
+            &mut parser,
+            "import { a } from \"./a\";\nimport \"./side-effect\";\n",
+        )
+        .unwrap();
+        let names: Vec<&str> = parsed.imports.iter().map(|i| i.0.as_str()).collect();
+        assert_eq!(names, ["a", "./side-effect"]);
     }
 
     #[test]
@@ -624,14 +666,7 @@ export function signOut(): void {}
         let parent = repo.head().unwrap().peel_to_commit().unwrap();
         let sig = repo.signature().unwrap();
         let sha2 = repo
-            .commit(
-                Some("HEAD"),
-                &sig,
-                &sig,
-                "add non-ts",
-                &tree,
-                &[&parent],
-            )
+            .commit(Some("HEAD"), &sig, &sig, "add non-ts", &tree, &[&parent])
             .unwrap()
             .to_string();
         let store = Store::open_in_memory().unwrap();
