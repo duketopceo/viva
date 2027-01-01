@@ -195,7 +195,7 @@ fn tree_digest(root: &Path, excluded: &[PathBuf]) -> Result<[u8; 32]> {
     let mut h = Sha256::new();
     for rel in paths {
         let full = root.join(&rel);
-        if excluded.contains(&full) {
+        if excluded.contains(&full) || parent_replaced(root, &rel) {
             continue;
         }
         let meta = match std::fs::symlink_metadata(&full) {
@@ -231,6 +231,15 @@ fn tree_digest(root: &Path, excluded: &[PathBuf]) -> Result<[u8; 32]> {
     Ok(h.finalize().into())
 }
 
+/// Whether a directory above `rel` is now a file or symlink. The tracked path is then gone:
+/// opening it would fail or read through the link. The replacement is listed and hashed itself.
+fn parent_replaced(root: &Path, rel: &Path) -> bool {
+    rel.ancestors()
+        .skip(1)
+        .take_while(|dir| !dir.as_os_str().is_empty())
+        .any(|dir| std::fs::symlink_metadata(root.join(dir)).is_ok_and(|m| !m.is_dir()))
+}
+
 fn unreadable(path: &Path, e: std::io::Error) -> CoreError {
     CoreError::Msg(format!("fingerprint: cannot read {}: {e}", path.display()))
 }
@@ -242,12 +251,23 @@ fn collect_git_files(repo: &git2::Repository, out: &mut Vec<PathBuf>) -> Result<
         .include_unmodified(true)
         .include_ignored(false);
     for entry in repo.statuses(Some(&mut opts))?.iter() {
-        let path = entry
-            .path()
-            .ok_or_else(|| CoreError::Msg("fingerprint: path is not UTF-8".into()))?;
-        out.push(PathBuf::from(path.trim_end_matches('/')));
+        let bytes = entry.path_bytes();
+        out.push(git_path(bytes.strip_suffix(b"/").unwrap_or(bytes))?);
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn git_path(bytes: &[u8]) -> Result<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    Ok(std::ffi::OsStr::from_bytes(bytes).into())
+}
+
+#[cfg(not(unix))]
+fn git_path(bytes: &[u8]) -> Result<PathBuf> {
+    std::str::from_utf8(bytes)
+        .map(PathBuf::from)
+        .map_err(|_| CoreError::Msg("fingerprint: path is not UTF-8".into()))
 }
 
 fn collect_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
@@ -596,6 +616,68 @@ mod tests {
         std::fs::remove_file(&link).unwrap();
         std::os::unix::fs::symlink("elsewhere", &link).unwrap();
         assert_ne!(before, fingerprint_tree(dir.path()).unwrap());
+    }
+
+    fn commit_all(repo: &git2::Repository) {
+        let mut index = repo.index().unwrap();
+        index
+            .add_all(["*"], git2::IndexAddOption::DEFAULT, None)
+            .unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let sig = git2::Signature::now("t", "t@t").unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "i", &tree, &[])
+            .unwrap();
+    }
+
+    #[test]
+    fn fingerprint_hashes_a_file_that_replaced_a_tracked_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(dir.path()).unwrap();
+        let sub = dir.path().join("dir");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("a.ts"), "one").unwrap();
+        commit_all(&repo);
+        std::fs::remove_dir_all(&sub).unwrap();
+        std::fs::write(&sub, "one").unwrap();
+        let before = fingerprint_tree(dir.path()).unwrap();
+        std::fs::write(&sub, "two").unwrap();
+        assert_ne!(before, fingerprint_tree(dir.path()).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fingerprint_does_not_follow_a_symlink_that_replaced_a_tracked_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(dir.path()).unwrap();
+        let sub = dir.path().join("dir");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("a.ts"), "one").unwrap();
+        commit_all(&repo);
+        std::fs::remove_dir_all(&sub).unwrap();
+        std::fs::write(outside.path().join("a.ts"), "one").unwrap();
+        std::os::unix::fs::symlink(outside.path(), &sub).unwrap();
+        let before = fingerprint_tree(dir.path()).unwrap();
+        std::fs::write(outside.path().join("a.ts"), "two").unwrap();
+        assert_eq!(before, fingerprint_tree(dir.path()).unwrap());
+    }
+
+    // Linux only: macOS filesystems reject names that are not UTF-8.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fingerprint_keeps_non_utf8_names_lossless() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        git2::Repository::init(dir.path()).unwrap();
+        let named = |b: &'static [u8]| dir.path().join(std::ffi::OsStr::from_bytes(b));
+        std::fs::write(named(b"a\xff.ts"), "one").unwrap();
+        let first = fingerprint_tree(dir.path()).unwrap();
+        std::fs::write(named(b"a\xff.ts"), "two").unwrap();
+        let edited = fingerprint_tree(dir.path()).unwrap();
+        assert_ne!(first, edited);
+        std::fs::rename(named(b"a\xff.ts"), named(b"a\xfe.ts")).unwrap();
+        assert_ne!(edited, fingerprint_tree(dir.path()).unwrap());
     }
 
     #[test]

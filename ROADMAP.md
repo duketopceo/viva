@@ -27,8 +27,10 @@ Living roadmap notes: `docs/plans/2026-11-13-0000-feat-viva-full-roadmap-plan.md
   call-edge graph → SQLite records keyed to commit SHA — [#2](https://github.com/duketopceo/viva/pull/2); fixture `crates/viva-index/tests/fixtures/ts-mini/`
 - [ ] Evidence model: static / observed / inferred categories with source anchors
   (persistable schema — origin U3; explain already *labels* categories)
-- [x] Working-tree fingerprint so explanations bind to the exact revision viewed —
-  `fingerprint_tree` (paths and contents) + `--fingerprint-dirty` on `viva index`
+- [x] Working-tree fingerprint (paths and contents) computed and recorded on request —
+  `fingerprint_tree`; `--fingerprint-dirty` on `viva index`, `dirty` on
+  `register_target`. Explain does not use or validate it yet, and dashboard targets
+  are registered without one
 - [x] Exact symbol-name search (text/FTS follows) — `viva search`,
   `Store::find_symbols`. Path-prefix lookup is a store API only
   (`find_symbols_by_path_prefix`), not a CLI command
