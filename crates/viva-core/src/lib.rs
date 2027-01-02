@@ -254,6 +254,31 @@ fn collect_git_files(repo: &git2::Repository, out: &mut Vec<PathBuf>) -> Result<
         let bytes = entry.path_bytes();
         out.push(git_path(bytes.strip_suffix(b"/").unwrap_or(bytes))?);
     }
+    // `statuses` silently leaves out directories it cannot read.
+    match repo.workdir() {
+        Some(root) => check_readable(repo, root, root),
+        None => Ok(()),
+    }
+}
+
+/// Fail on a directory that is not ignored and cannot be listed or entered. Ignored trees and
+/// symlinks are not walked; nested repositories are checked when they are hashed.
+fn check_readable(repo: &git2::Repository, root: &Path, dir: &Path) -> Result<()> {
+    for entry in std::fs::read_dir(dir).map_err(|e| unreadable(dir, e))? {
+        let entry = entry.map_err(|e| unreadable(dir, e))?;
+        let path = entry.path();
+        let kind = entry.file_type().map_err(|e| unreadable(&path, e))?;
+        if !kind.is_dir() || entry.file_name() == ".git" {
+            continue;
+        }
+        let relative = path.strip_prefix(root).unwrap_or(&path);
+        if repo.is_path_ignored(relative)? || git2::Repository::open(&path).is_ok() {
+            continue;
+        }
+        // Listing succeeds without search permission, so also resolve a name inside.
+        std::fs::symlink_metadata(path.join(".")).map_err(|e| unreadable(&path, e))?;
+        check_readable(repo, root, &path)?;
+    }
     Ok(())
 }
 
@@ -678,6 +703,60 @@ mod tests {
         assert_ne!(first, edited);
         std::fs::rename(named(b"a\xff.ts"), named(b"a\xfe.ts")).unwrap();
         assert_ne!(edited, fingerprint_tree(dir.path()).unwrap());
+    }
+
+    /// Sets a directory's mode and restores it on drop, so a failed assertion still cleans up.
+    #[cfg(unix)]
+    struct Mode(std::path::PathBuf);
+
+    #[cfg(unix)]
+    impl Mode {
+        fn set(path: &Path, mode: u32) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+            Mode(path.to_path_buf())
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Mode {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fingerprint_fails_on_an_unreadable_untracked_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        git2::Repository::init(dir.path()).unwrap();
+        let locked = dir.path().join("src/locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(locked.join("a.ts"), "one").unwrap();
+        // 000 cannot be listed; 600 can be listed but not entered.
+        for mode in [0o000, 0o600] {
+            let _mode = Mode::set(&locked, mode);
+            if std::fs::metadata(locked.join("a.ts")).is_ok() {
+                return; // root ignores permissions
+            }
+            let result = fingerprint_tree(dir.path());
+            let message = result.expect_err(&format!("mode {mode:o}")).to_string();
+            assert!(message.contains("cannot read"), "{message}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fingerprint_allows_an_unreadable_ignored_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        git2::Repository::init(dir.path()).unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "node_modules/\n").unwrap();
+        let ignored = dir.path().join("node_modules");
+        std::fs::create_dir(&ignored).unwrap();
+        std::fs::write(ignored.join("a.js"), "one").unwrap();
+        let _mode = Mode::set(&ignored, 0o000);
+        fingerprint_tree(dir.path()).unwrap();
     }
 
     #[test]
