@@ -23,7 +23,7 @@ origin_plan: docs/plans/2026-11-12-0000-feat-viva-v1-plan.md
 |---|---|
 | Workspace crates `viva-db` / `viva-core` / CLI | Done |
 | HTML audit dashboard + pin/explain + CBM/graphify degrade | Done (Phase 0 wedge ahead of Rune) — [#2](https://github.com/duketopceo/viva/pull/2), [#3](https://github.com/duketopceo/viva/pull/3) |
-| Commit-pinned tree-sitter indexer + symbol search | **Done** — [#2](https://github.com/duketopceo/viva/pull/2); slice `docs/plans/2026-11-13-0001-feat-viva-commit-pinned-indexer-plan.md` (IDX-U1–U4) |
+| Commit-pinned tree-sitter indexer + symbol search | **Done** — [#2](https://github.com/duketopceo/viva/pull/2); slice `docs/plans/2026-11-13-0001-feat-viva-commit-pinned-indexer-plan.md` (IDX-U1–U4; exact path search still open) |
 | Evidence/assessment schema | Next — `docs/plans/2026-11-14-0000-feat-viva-evidence-schema-plan.md` |
 | Understanding graph, tutor, journeys | Not started |
 
@@ -35,9 +35,9 @@ Unchanged from origin plan and BRIEF. VIVA understands a particular revision of 
 
 ```text
 U1   Workspace + service skeleton (+ HTML wedge landed)   Done
-U2   Commit-pinned indexer (tree-sitter)                  Done (IDX-U1–U4)
+U2   Commit-pinned indexer (tree-sitter)                  Done (IDX-U1–U3; U4 symbol search only)
 U3   Evidence + assessment schema                         ← active next
-U4   Exact search + symbol/reference queries              Partial (path/symbol done; FTS deferred)
+U4   Exact search + symbol/reference queries              Partial (symbol-name done; path, refs, FTS open)
 U5   Understanding graph builder
 U6   Repository map + source viewer (Rune)
 U7   Evidence drawer + staleness

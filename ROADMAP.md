@@ -13,9 +13,9 @@ Living roadmap notes: `docs/plans/2026-11-13-0000-feat-viva-full-roadmap-plan.md
 | Unit | Title | Owner | Status | Evidence |
 |------|-------|-------|--------|----------|
 | U1 | Workspace + HTML audit wedge | agent | **Done** | [#2](https://github.com/duketopceo/viva/pull/2), [#3](https://github.com/duketopceo/viva/pull/3); `cargo test -p viva` |
-| U2 / IDX-U1–U4 | Commit-pinned TypeScript indexer + symbol search | agent | **Done** | [#2](https://github.com/duketopceo/viva/pull/2); gate tests in `viva-index` / this PR; `cargo test -p viva-index -p viva-db -p viva-core` |
+| U2 / IDX-U1–U4 (symbol search) | Commit-pinned TypeScript indexer + symbol search | agent | **Done** | [#2](https://github.com/duketopceo/viva/pull/2); gate tests in `viva-index` / this PR; `cargo test -p viva-index -p viva-db -p viva-core` |
 | U3 | Evidence + assessment schema | agent | **Next** | Plan: `docs/plans/2026-11-14-0000-feat-viva-evidence-schema-plan.md` |
-| U4 (remainder) | FTS5 text search + callers/callees expansion | agent | Open | Exact symbol-name search landed with U2; FTS deferred |
+| U4 (remainder) | FTS5 text search + callers/callees expansion | agent | Open | Exact symbol-name search landed with U2; exact path search open; FTS deferred |
 | U5–U11 | Graph, Rune explorer, tutor, journeys | agent / Luke | Open | Origin plan |
 
 ## Phase 0 — Indexing core (plan v1, units U1–U4)
