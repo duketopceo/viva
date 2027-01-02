@@ -14,6 +14,8 @@ pub enum CoreError {
     Db(#[from] viva_db::DbError),
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
+    #[error("git: {0}")]
+    Git(#[from] git2::Error),
     #[error("{0}")]
     Msg(String),
 }
@@ -157,34 +159,154 @@ fn visit(root: &Path, dir: &Path, needle: &str, out: &mut Vec<String>) -> std::i
     Ok(())
 }
 
+/// Digest of the working tree's paths and contents, prefixed with its format version.
+///
+/// In a git work tree this covers tracked and untracked, non-ignored files; elsewhere, every file
+/// outside `.git`. Symlinks are hashed by target and never followed. An unreadable file is an
+/// error, because its revision cannot be bound. Values without the `v2:` prefix hashed paths only.
 pub fn fingerprint_tree(root: &Path) -> Result<String> {
-    let mut paths = Vec::new();
-    collect_files(root, root, &mut paths)?;
-    paths.sort();
-    let mut h = Sha256::new();
-    for p in paths {
-        h.update(p.as_bytes());
-        h.update(b"\n");
-    }
-    Ok(hex::encode(h.finalize()))
+    fingerprint_tree_excluding(root, None)
 }
 
-fn collect_files(root: &Path, dir: &Path, out: &mut Vec<String>) -> std::io::Result<()> {
+/// [`fingerprint_tree`], leaving out viva's own SQLite database and its sidecar files.
+pub fn fingerprint_tree_excluding(root: &Path, database: Option<&Path>) -> Result<String> {
+    let mut excluded = Vec::new();
+    if let Some(db) = database.and_then(|p| p.canonicalize().ok()) {
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let mut name = db.clone().into_os_string();
+            name.push(suffix);
+            excluded.push(PathBuf::from(name));
+        }
+    }
+    let digest = tree_digest(&root.canonicalize()?, &excluded)?;
+    Ok(format!("v2:{}", hex::encode(digest)))
+}
+
+fn tree_digest(root: &Path, excluded: &[PathBuf]) -> Result<[u8; 32]> {
+    let mut paths = Vec::new();
+    match git2::Repository::open(root) {
+        Ok(repo) => collect_git_files(&repo, &mut paths)?,
+        Err(e) if e.code() == git2::ErrorCode::NotFound => collect_files(root, root, &mut paths)?,
+        Err(e) => return Err(e.into()),
+    }
+    paths.sort();
+    paths.dedup();
+
+    let mut h = Sha256::new();
+    for rel in paths {
+        let full = root.join(&rel);
+        if excluded.contains(&full) || parent_replaced(root, &rel) {
+            continue;
+        }
+        let meta = match std::fs::symlink_metadata(&full) {
+            Ok(meta) => meta,
+            // Tracked in git but deleted from disk: the missing path is the change.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(unreadable(&full, e)),
+        };
+        let (tag, digest): (u8, [u8; 32]) = if meta.is_symlink() {
+            let target = std::fs::read_link(&full).map_err(|e| unreadable(&full, e))?;
+            (
+                b'l',
+                Sha256::digest(target.as_os_str().as_encoded_bytes()).into(),
+            )
+        } else if meta.is_dir() {
+            // Submodule or nested repository.
+            (b'd', tree_digest(&full, excluded)?)
+        } else if meta.is_file() {
+            let mut content = Sha256::new();
+            let mut file = std::fs::File::open(&full).map_err(|e| unreadable(&full, e))?;
+            // Streams, so large files are not held in memory.
+            std::io::copy(&mut file, &mut content).map_err(|e| unreadable(&full, e))?;
+            (b'f', content.finalize().into())
+        } else {
+            // FIFOs and sockets are never opened: reading one can block.
+            (b'o', [0; 32])
+        };
+        // NUL cannot occur in a path and the digest is fixed width, so records cannot run together.
+        h.update(rel.as_os_str().as_encoded_bytes());
+        h.update([0, tag]);
+        h.update(digest);
+    }
+    Ok(h.finalize().into())
+}
+
+/// Whether a directory above `rel` is now a file or symlink. The tracked path is then gone:
+/// opening it would fail or read through the link. The replacement is listed and hashed itself.
+fn parent_replaced(root: &Path, rel: &Path) -> bool {
+    rel.ancestors()
+        .skip(1)
+        .take_while(|dir| !dir.as_os_str().is_empty())
+        .any(|dir| std::fs::symlink_metadata(root.join(dir)).is_ok_and(|m| !m.is_dir()))
+}
+
+fn unreadable(path: &Path, e: std::io::Error) -> CoreError {
+    CoreError::Msg(format!("fingerprint: cannot read {}: {e}", path.display()))
+}
+
+fn collect_git_files(repo: &git2::Repository, out: &mut Vec<PathBuf>) -> Result<()> {
+    let mut opts = git2::StatusOptions::new();
+    opts.include_untracked(true)
+        .recurse_untracked_dirs(true)
+        .include_unmodified(true)
+        .include_ignored(false);
+    for entry in repo.statuses(Some(&mut opts))?.iter() {
+        let bytes = entry.path_bytes();
+        out.push(git_path(bytes.strip_suffix(b"/").unwrap_or(bytes))?);
+    }
+    // `statuses` silently leaves out directories it cannot read.
+    match repo.workdir() {
+        Some(root) => check_readable(repo, root, root),
+        None => Ok(()),
+    }
+}
+
+/// Fail on a directory that is not ignored and cannot be listed or entered. Ignored trees and
+/// symlinks are not walked; nested repositories are checked when they are hashed.
+fn check_readable(repo: &git2::Repository, root: &Path, dir: &Path) -> Result<()> {
+    for entry in std::fs::read_dir(dir).map_err(|e| unreadable(dir, e))? {
+        let entry = entry.map_err(|e| unreadable(dir, e))?;
+        let path = entry.path();
+        let kind = entry.file_type().map_err(|e| unreadable(&path, e))?;
+        if !kind.is_dir() || entry.file_name() == ".git" {
+            continue;
+        }
+        let relative = path.strip_prefix(root).unwrap_or(&path);
+        if repo.is_path_ignored(relative)? || git2::Repository::open(&path).is_ok() {
+            continue;
+        }
+        // Listing succeeds without search permission, so also resolve a name inside.
+        std::fs::symlink_metadata(path.join(".")).map_err(|e| unreadable(&path, e))?;
+        check_readable(repo, root, &path)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn git_path(bytes: &[u8]) -> Result<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    Ok(std::ffi::OsStr::from_bytes(bytes).into())
+}
+
+#[cfg(not(unix))]
+fn git_path(bytes: &[u8]) -> Result<PathBuf> {
+    std::str::from_utf8(bytes)
+        .map(PathBuf::from)
+        .map_err(|_| CoreError::Msg("fingerprint: path is not UTF-8".into()))
+}
+
+fn collect_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
         if entry.file_name() == ".git" {
             continue;
         }
-        if path.is_dir() {
+        // `file_type` does not follow symlinks, so link cycles cannot recurse.
+        if entry.file_type()?.is_dir() {
             collect_files(root, &path, out)?;
         } else {
-            out.push(
-                path.strip_prefix(root)
-                    .unwrap_or(&path)
-                    .to_string_lossy()
-                    .to_string(),
-            );
+            out.push(path.strip_prefix(root).unwrap_or(&path).to_path_buf());
         }
     }
     Ok(())
@@ -231,7 +353,15 @@ impl Auditor {
         dirty: bool,
     ) -> Result<ExplainTarget> {
         let fp = if dirty {
-            Some(fingerprint_tree(&self.repo_root)?)
+            let database = self
+                .store
+                .lock()
+                .map_err(|_| CoreError::Msg("store lock poisoned".into()))?
+                .path();
+            Some(fingerprint_tree_excluding(
+                &self.repo_root,
+                database.as_deref(),
+            )?)
         } else {
             None
         };
@@ -465,6 +595,168 @@ mod tests {
         }));
         assert_eq!(exp.retrieval.path_search, AdapterStatus::Used);
         assert_eq!(exp.retrieval.codebase_memory, AdapterStatus::Absent);
+    }
+
+    #[test]
+    fn fingerprint_changes_when_a_file_is_edited_in_place() {
+        for git in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            if git {
+                git2::Repository::init(dir.path()).unwrap();
+            }
+            let file = dir.path().join("a.ts");
+            std::fs::write(&file, "one").unwrap();
+            let before = fingerprint_tree(dir.path()).unwrap();
+            assert!(before.starts_with("v2:"));
+            assert_eq!(before, fingerprint_tree(dir.path()).unwrap());
+            std::fs::write(&file, "two").unwrap();
+            assert_ne!(before, fingerprint_tree(dir.path()).unwrap(), "git={git}");
+        }
+    }
+
+    #[test]
+    fn fingerprint_skips_ignored_files_and_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        git2::Repository::init(dir.path()).unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "build/\n").unwrap();
+        std::fs::create_dir(dir.path().join("build")).unwrap();
+        let db = dir.path().join("viva.db");
+        std::fs::write(&db, "one").unwrap();
+        let before = fingerprint_tree_excluding(dir.path(), Some(&db)).unwrap();
+        std::fs::write(dir.path().join("build/out.js"), "ignored").unwrap();
+        std::fs::write(&db, "two").unwrap();
+        assert_eq!(
+            before,
+            fingerprint_tree_excluding(dir.path(), Some(&db)).unwrap()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fingerprint_hashes_symlink_targets_without_following() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("loop");
+        std::os::unix::fs::symlink(".", &link).unwrap();
+        let before = fingerprint_tree(dir.path()).unwrap();
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("elsewhere", &link).unwrap();
+        assert_ne!(before, fingerprint_tree(dir.path()).unwrap());
+    }
+
+    fn commit_all(repo: &git2::Repository) {
+        let mut index = repo.index().unwrap();
+        index
+            .add_all(["*"], git2::IndexAddOption::DEFAULT, None)
+            .unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let sig = git2::Signature::now("t", "t@t").unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "i", &tree, &[])
+            .unwrap();
+    }
+
+    #[test]
+    fn fingerprint_hashes_a_file_that_replaced_a_tracked_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(dir.path()).unwrap();
+        let sub = dir.path().join("dir");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("a.ts"), "one").unwrap();
+        commit_all(&repo);
+        std::fs::remove_dir_all(&sub).unwrap();
+        std::fs::write(&sub, "one").unwrap();
+        let before = fingerprint_tree(dir.path()).unwrap();
+        std::fs::write(&sub, "two").unwrap();
+        assert_ne!(before, fingerprint_tree(dir.path()).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fingerprint_does_not_follow_a_symlink_that_replaced_a_tracked_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(dir.path()).unwrap();
+        let sub = dir.path().join("dir");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("a.ts"), "one").unwrap();
+        commit_all(&repo);
+        std::fs::remove_dir_all(&sub).unwrap();
+        std::fs::write(outside.path().join("a.ts"), "one").unwrap();
+        std::os::unix::fs::symlink(outside.path(), &sub).unwrap();
+        let before = fingerprint_tree(dir.path()).unwrap();
+        std::fs::write(outside.path().join("a.ts"), "two").unwrap();
+        assert_eq!(before, fingerprint_tree(dir.path()).unwrap());
+    }
+
+    // Linux only: macOS filesystems reject names that are not UTF-8.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fingerprint_keeps_non_utf8_names_lossless() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        git2::Repository::init(dir.path()).unwrap();
+        let named = |b: &'static [u8]| dir.path().join(std::ffi::OsStr::from_bytes(b));
+        std::fs::write(named(b"a\xff.ts"), "one").unwrap();
+        let first = fingerprint_tree(dir.path()).unwrap();
+        std::fs::write(named(b"a\xff.ts"), "two").unwrap();
+        let edited = fingerprint_tree(dir.path()).unwrap();
+        assert_ne!(first, edited);
+        std::fs::rename(named(b"a\xff.ts"), named(b"a\xfe.ts")).unwrap();
+        assert_ne!(edited, fingerprint_tree(dir.path()).unwrap());
+    }
+
+    /// Sets a directory's mode and restores it on drop, so a failed assertion still cleans up.
+    #[cfg(unix)]
+    struct Mode(std::path::PathBuf);
+
+    #[cfg(unix)]
+    impl Mode {
+        fn set(path: &Path, mode: u32) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+            Mode(path.to_path_buf())
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Mode {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fingerprint_fails_on_an_unreadable_untracked_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        git2::Repository::init(dir.path()).unwrap();
+        let locked = dir.path().join("src/locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(locked.join("a.ts"), "one").unwrap();
+        // 000 cannot be listed; 600 can be listed but not entered.
+        for mode in [0o000, 0o600] {
+            let _mode = Mode::set(&locked, mode);
+            if std::fs::metadata(locked.join("a.ts")).is_ok() {
+                return; // root ignores permissions
+            }
+            let result = fingerprint_tree(dir.path());
+            let message = result.expect_err(&format!("mode {mode:o}")).to_string();
+            assert!(message.contains("cannot read"), "{message}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fingerprint_allows_an_unreadable_ignored_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        git2::Repository::init(dir.path()).unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "node_modules/\n").unwrap();
+        let ignored = dir.path().join("node_modules");
+        std::fs::create_dir(&ignored).unwrap();
+        std::fs::write(ignored.join("a.js"), "one").unwrap();
+        let _mode = Mode::set(&ignored, 0o000);
+        fingerprint_tree(dir.path()).unwrap();
     }
 
     #[test]

@@ -183,9 +183,20 @@ IDX-U1 docs → IDX-U2 schema → IDX-U3 indexer → IDX-U4 CLI/search/explain.
 
 ## Definition of Done
 
-- IDX-U1–U4 complete; workspace tests green.
+- IDX-U1–U4 complete except exact path search (open, see below); workspace tests green.
 - Every indexed symbol/edge carries matching `commit_sha`.
-- Path + symbol exact search works without embeddings.
+- Path + symbol exact search works without embeddings. **Open for paths:** only symbol-name search is exact. Path lookup is a prefix match in the store (`find_symbols_by_path_prefix`) with no CLI command.
 - Explain uses indexed line ranges when available; degrade honesty unchanged.
 - ROADMAP / full-roadmap describe understanding-your-own-code; full-roadmap does not supersede origin.
 - No secrets in fixtures or logs.
+
+## Evidence (landed)
+
+| Unit | Status | Evidence |
+|---|---|---|
+| IDX-U1 | Done | ROADMAP + full-roadmap BRIEF-aligned in [#2](https://github.com/duketopceo/viva/pull/2) |
+| IDX-U2 | Done | `viva-db` index tables + commit mismatch rejection; `cargo test -p viva-db` |
+| IDX-U3 | Done | `viva-index` + fixture `tests/fixtures/ts-mini/`; `cargo test -p viva-index` (incl. `phase0_gate_*`) |
+| IDX-U4 | Partial | Done: `viva index` / `viva search` (exact symbol name) / explain symbol line ranges; `cargo test -p viva-core`. Open: exact path search |
+
+Merged: [#2](https://github.com/duketopceo/viva/pull/2). Gate ledger closed on main via follow-up ROADMAP evidence PR.

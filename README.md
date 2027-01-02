@@ -11,6 +11,8 @@
 
 ## Stack
 
+Target design. Today the repo has the indexer, the SQLite store, a CLI and a local HTML audit dashboard; the tutor, mastery records and Rune UI are not built yet (see `ROADMAP.md`).
+
 - Rust workspace — one local binary: indexer + tutor service + UI
 - [Rune](https://github.com/anomalyco/rune) (GPU-rendered UI, pinned dev rev) + `rune-kit` components
 - SQLite for index/graph/mastery records; filesystem artifact store for snapshots and traces
@@ -23,20 +25,27 @@
 git clone https://github.com/duketopceo/viva
 cd viva
 
-# toolchain: Rust 1.99.1
+# toolchain: see rust-toolchain.toml
 rustup show
 
-# env vars
-cp .env.example .env
-# fill in .env (OPENROUTER_API_KEY at minimum)
-
-# run — no crates yet; first runnable slice lands with plan unit U1
-cargo build --workspace
+# build + tests
+cargo test --workspace
+# the Phase 0 indexer gate also needs a real TypeScript git repo; the tests above skip it
+# (read-only, in-memory database; all gate commands are in ROADMAP.md):
+# VIVA_GATE_REPO=/path/to/ts-repo cargo test -p viva-index -- --ignored --nocapture phase0_gate
+cargo run -p viva -- --help
+# index a TypeScript git repo, then exact symbol search:
+# cargo run -p viva -- --db viva.db index --repo /path/to/ts-repo --commit HEAD
+# cargo run -p viva -- --db viva.db search signIn --repo /path/to/ts-repo --commit HEAD
+# HTML audit dashboard (default):
+# cargo run -p viva -- serve --repo /path/to/ts-repo --port 8787
 ```
+
+Tutor / OpenRouter env vars are not required for the indexer gate (Phase 0).
 
 ## Deploy
 
-Local-first desktop app. Indexes repositories on your machine; optional DeepTutor connector is evaluated in plan unit U10 — no fork of DeepTutor.
+Local-first (CLI and local HTML dashboard today; desktop UI planned). Indexes repositories on your machine; optional DeepTutor connector is evaluated in plan unit U10 — no fork of DeepTutor.
 
 ## Docs
 

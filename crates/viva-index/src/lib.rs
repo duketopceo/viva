@@ -5,7 +5,7 @@ use git2::{ObjectType, Oid, Repository, TreeWalkMode, TreeWalkResult};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 use tree_sitter::{Node, Parser, TreeCursor};
-use viva_core::fingerprint_tree;
+use viva_core::fingerprint_tree_excluding;
 use viva_db::{IndexRun, ReferenceRow, Store, SymbolEdge, SymbolRow, new_id};
 
 #[derive(Debug, Error)]
@@ -49,7 +49,10 @@ pub fn index_commit(store: &Store, opts: &IndexOptions) -> Result<IndexSummary> 
     let ignore = load_gitignore_at_tree(&repo, &tree)?;
 
     let fp = if opts.fingerprint_dirty {
-        Some(fingerprint_tree(&opts.repo_root).map_err(|e| IndexError::Msg(e.to_string()))?)
+        Some(
+            fingerprint_tree_excluding(&opts.repo_root, store.path().as_deref())
+                .map_err(|e| IndexError::Msg(e.to_string()))?,
+        )
     } else {
         None
     };
@@ -298,27 +301,16 @@ fn child_named(source: &str, node: Node, field: &str) -> Option<String> {
 }
 
 fn first_identifier(source: &str, node: Node) -> Option<String> {
-    let mut c = node.walk();
-    loop {
-        let n = c.node();
-        if n.kind() == "identifier" || n.kind() == "string" {
-            let t = n.utf8_text(source.as_bytes()).ok()?;
-            let cleaned = t.trim_matches('"').trim_matches('\'').to_string();
-            if !cleaned.is_empty() {
-                return Some(cleaned);
-            }
-        }
-        if c.goto_first_child() {
-            if let Some(v) = first_identifier(source, c.node()) {
-                return Some(v);
-            }
-            c.goto_parent();
-        }
-        if !c.goto_next_sibling() {
-            break;
+    if node.kind() == "identifier" || node.kind() == "string" {
+        let t = node.utf8_text(source.as_bytes()).ok()?;
+        let cleaned = t.trim_matches('"').trim_matches('\'').to_string();
+        if !cleaned.is_empty() {
+            return Some(cleaned);
         }
     }
-    None
+    let mut cursor = node.walk();
+    node.children(&mut cursor)
+        .find_map(|child| first_identifier(source, child))
 }
 
 fn call_name(source: &str, node: Node) -> Option<String> {
@@ -397,32 +389,35 @@ fn persist_parse(
 mod tests {
     use super::*;
     use std::fs;
+    use std::path::Path as StdPath;
     use tempfile::tempdir;
+    use viva_core::fingerprint_tree;
 
-    fn init_repo_with_auth(dir: &Path) -> String {
+    fn fixture_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ts-mini")
+    }
+
+    fn copy_dir(src: &StdPath, dst: &StdPath) {
+        fs::create_dir_all(dst).unwrap();
+        for entry in fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let to = dst.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_dir(&entry.path(), &to);
+            } else {
+                fs::copy(entry.path(), to).unwrap();
+            }
+        }
+    }
+
+    fn init_repo_from_fixture(dir: &Path) -> String {
+        copy_dir(&fixture_root(), dir);
         let repo = Repository::init(dir).unwrap();
         {
             let mut cfg = repo.config().unwrap();
             cfg.set_str("user.name", "viva-test").unwrap();
             cfg.set_str("user.email", "viva@test.local").unwrap();
         }
-        fs::create_dir_all(dir.join("src")).unwrap();
-        fs::write(
-            dir.join("src/auth.ts"),
-            r#"
-export function validate(x: string): boolean {
-  return x.length > 0;
-}
-
-export function signIn(user: string): boolean {
-  return validate(user);
-}
-"#,
-        )
-        .unwrap();
-        fs::write(dir.join(".gitignore"), "skip-me.ts\n").unwrap();
-        fs::write(dir.join("skip-me.ts"), "export function hidden() {}\n").unwrap();
-
         let mut index = repo.index().unwrap();
         index
             .add_all(["*"].iter(), git2::IndexAddOption::DEFAULT, None)
@@ -431,10 +426,13 @@ export function signIn(user: string): boolean {
         let oid = index.write_tree().unwrap();
         let tree = repo.find_tree(oid).unwrap();
         let sig = repo.signature().unwrap();
-        let commit = repo
-            .commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
-            .unwrap();
-        commit.to_string()
+        repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
+            .unwrap()
+            .to_string()
+    }
+
+    fn init_repo_with_auth(dir: &Path) -> String {
+        init_repo_from_fixture(dir)
     }
 
     #[test]
@@ -539,5 +537,151 @@ export function signOut(): void {}
             summary.working_tree_fingerprint.as_deref(),
             Some(from_core.as_str())
         );
+    }
+
+    #[test]
+    fn phase0_gate_every_symbol_resolves_to_file_line_commit() {
+        let dir = tempdir().unwrap();
+        let sha = init_repo_from_fixture(dir.path());
+        let store = Store::open_in_memory().unwrap();
+        index_commit(
+            &store,
+            &IndexOptions {
+                repo_root: dir.path().to_path_buf(),
+                commit_sha: sha.clone(),
+                fingerprint_dirty: false,
+            },
+        )
+        .unwrap();
+        let all = store.list_symbols_at_commit(&sha).unwrap();
+        assert!(
+            !all.is_empty(),
+            "fixture must yield at least one indexed symbol"
+        );
+        assert_anchors_resolve(dir.path(), &sha, &all);
+    }
+
+    fn assert_anchors_resolve(root: &Path, sha: &str, all: &[SymbolRow]) {
+        let repo = Repository::open(root).unwrap();
+        let commit = repo.find_commit(Oid::from_str(sha).unwrap()).unwrap();
+        let tree = commit.tree().unwrap();
+        for sym in all {
+            assert_eq!(sym.commit_sha, sha);
+            assert!(!sym.file_path.is_empty());
+            assert!(sym.start_line >= 1);
+            assert!(sym.end_line >= sym.start_line);
+            assert!(sym.end_byte >= sym.start_byte);
+            let entry = tree.get_path(Path::new(&sym.file_path)).unwrap();
+            let blob = entry.to_object(&repo).unwrap().peel_to_blob().unwrap();
+            let text = std::str::from_utf8(blob.content()).unwrap();
+            let line_count = text.lines().count() as u32;
+            assert!(
+                sym.end_line <= line_count.max(1),
+                "{} end_line {} beyond blob lines {}",
+                sym.name,
+                sym.end_line,
+                line_count
+            );
+            assert!(
+                (sym.end_byte as usize) <= text.len(),
+                "{} end_byte {} beyond blob len {}",
+                sym.name,
+                sym.end_byte,
+                text.len()
+            );
+            let line_at = |byte: usize| text[..byte].matches('\n').count() as u32 + 1;
+            assert_eq!(
+                sym.start_line,
+                line_at(sym.start_byte as usize),
+                "{}",
+                sym.name
+            );
+            assert_eq!(sym.end_line, line_at(sym.end_byte as usize), "{}", sym.name);
+            let slice = &text[sym.start_byte as usize..sym.end_byte as usize];
+            assert!(
+                slice.contains(&sym.name),
+                "symbol {} not found in commit blob range for {}",
+                sym.name,
+                sym.file_path
+            );
+        }
+    }
+
+    /// Gate on a real repository; reads it only. Run with:
+    /// `VIVA_GATE_REPO=<path> cargo test -p viva-index -- --ignored --nocapture phase0_gate`
+    #[test]
+    #[ignore = "needs VIVA_GATE_REPO"]
+    fn phase0_gate_real_repository() {
+        let root = PathBuf::from(std::env::var_os("VIVA_GATE_REPO").expect("set VIVA_GATE_REPO"));
+        let store = Store::open_in_memory().unwrap();
+        let summary = index_commit(
+            &store,
+            &IndexOptions {
+                repo_root: root.clone(),
+                commit_sha: "HEAD".into(),
+                fingerprint_dirty: false,
+            },
+        )
+        .unwrap();
+        let all = store.list_symbols_at_commit(&summary.commit_sha).unwrap();
+        assert!(!all.is_empty(), "no symbols indexed");
+        assert_eq!(all.len(), summary.symbols);
+        assert_anchors_resolve(&root, &summary.commit_sha, &all);
+        println!(
+            "gate: {} symbols resolved at {}",
+            all.len(),
+            summary.commit_sha
+        );
+    }
+
+    #[test]
+    fn import_statements_are_recorded_as_references() {
+        let mut parser = Parser::new();
+        parser
+            .set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into())
+            .unwrap();
+        let parsed = parse_typescript(
+            &mut parser,
+            "import { a } from \"./a\";\nimport \"./side-effect\";\n",
+        )
+        .unwrap();
+        let names: Vec<&str> = parsed.imports.iter().map(|i| i.0.as_str()).collect();
+        assert_eq!(names, ["a", "./side-effect"]);
+    }
+
+    #[test]
+    fn non_typescript_files_skipped_without_error() {
+        let dir = tempdir().unwrap();
+        let sha = init_repo_from_fixture(dir.path());
+        fs::write(dir.path().join("notes.md"), "# not code\n").unwrap();
+        fs::write(dir.path().join("plain.js"), "function ignored() {}\n").unwrap();
+        let repo = Repository::open(dir.path()).unwrap();
+        let mut index = repo.index().unwrap();
+        index
+            .add_all(["*"].iter(), git2::IndexAddOption::DEFAULT, None)
+            .unwrap();
+        index.write().unwrap();
+        let oid = index.write_tree().unwrap();
+        let tree = repo.find_tree(oid).unwrap();
+        let parent = repo.head().unwrap().peel_to_commit().unwrap();
+        let sig = repo.signature().unwrap();
+        let sha2 = repo
+            .commit(Some("HEAD"), &sig, &sig, "add non-ts", &tree, &[&parent])
+            .unwrap()
+            .to_string();
+        let store = Store::open_in_memory().unwrap();
+        let summary = index_commit(
+            &store,
+            &IndexOptions {
+                repo_root: dir.path().to_path_buf(),
+                commit_sha: sha2.clone(),
+                fingerprint_dirty: false,
+            },
+        )
+        .unwrap();
+        assert!(summary.symbols >= 2);
+        assert!(store.find_symbols(&sha2, "ignored").unwrap().is_empty());
+        assert_eq!(store.find_symbols(&sha, "signIn").unwrap().len(), 0);
+        assert_eq!(store.find_symbols(&sha2, "signIn").unwrap().len(), 1);
     }
 }
